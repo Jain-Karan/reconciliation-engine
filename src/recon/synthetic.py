@@ -248,7 +248,9 @@ def build(root: str | Path, n_sales: int = 100_000, seed: int = 7) -> dict:
         expected[f"{ref[i]}|{kind}"] = str(label[i])
     # records visible on one side of the period boundary only are timing, not breaks
     for i in np.flatnonzero(led_in != proc_in):
-        expected[f"{ref[i]}|sale"] = "timing"
+        # a processor-only row without a merchant reference can only be keyed by its own id
+        key = f"psp:psp_{i:010d}" if (proc_in[i] and missing_ref[i]) else ref[i]
+        expected[f"{key}|sale"] = "timing"
     for j in np.flatnonzero(adj_led_in != adj_proc_in):
         expected[f"{ref[adj[j]]}|{adj_type[j]}"] = "timing"
     truth = {

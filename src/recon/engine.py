@@ -14,6 +14,7 @@ from datetime import date
 
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
+from pyspark.sql.window import Window
 
 KINDS = ("sale", "refund", "chargeback")
 FEE_TYPE = {"sale": "fee", "chargeback": "chargeback_fee"}
@@ -31,6 +32,7 @@ ROOT_CAUSES = {
     "unbooked_refund": (True, "book the refund"),
     "unbooked_chargeback": (True, "book the chargeback and its fee"),
     "amount_mismatch": (True, "investigate: amounts differ with no known pattern"),
+    "unmatched_no_reference": (True, "match by hand: processor row has no merchant reference"),
     "warehouse_mismatch": (True, "re-run the warehouse load for the business date"),
 }
 
@@ -87,6 +89,7 @@ def _processor(processor: DataFrame) -> DataFrame:
         F.min("captured_at").alias("p_captured_at"),
         F.min("settled_at").alias("p_settled_at"),
         F.first("psp_txn_id").alias("psp_txn_id"),
+        F.max("unreferenced").alias("p_unreferenced"),
     )
 
 
@@ -98,31 +101,54 @@ def _warehouse(warehouse: DataFrame) -> DataFrame:
 
 
 def resolve_missing_refs(ledger: DataFrame, processor: DataFrame, period: Period) -> DataFrame:
-    """Processor rows without a merchant reference get the ref of the one ledger line with the
-    same USD amount booked within `match_window_s` after capture. Ambiguous candidates (more
-    than one ledger line fits) stay unresolved rather than being guessed."""
+    """Give processor rows without a merchant reference the ref of a ledger line with the same
+    USD amount and kind, booked within `match_window_s` after capture.
+
+    Only ledger lines that no referenced processor row already covers are candidates, and a
+    pairing is accepted only when each side is the other's nearest candidate in time. What
+    can't be paired keeps a null reference; `reconcile` reports it as unmatched_no_reference
+    instead of dropping it."""
+    w = Window
     orphans = processor.filter(F.col("merchant_ref").isNull())
-    lines = ledger.filter(F.col("entry_type").isin(*KINDS)).select(
-        "txn_ref", F.col("entry_type").alias("type"), "amount_usd_cents", "booked_at"
+    covered = (
+        processor.filter(F.col("merchant_ref").isNotNull())
+        .select(F.col("merchant_ref").alias("txn_ref"), "type")
+        .distinct()
     )
-    cand = orphans.alias("p").join(
-        lines.alias("l"),
-        (F.col("p.type") == F.col("l.type"))
-        & (F.col("p.gross_usd_cents") == F.col("l.amount_usd_cents"))
-        & (F.col("l.booked_at") >= F.col("p.captured_at"))
-        & (
-            F.col("l.booked_at")
-            <= F.col("p.captured_at") + F.expr(f"INTERVAL {period.match_window_s} SECONDS")
-        ),
+    lines = (
+        ledger.filter(F.col("entry_type").isin(*KINDS))
+        .select("txn_ref", F.col("entry_type").alias("type"), "amount_usd_cents", "booked_at")
+        .join(covered, ["txn_ref", "type"], "left_anti")
     )
-    unique = (
-        cand.groupBy("p.psp_txn_id")
-        .agg(F.count("*").alias("n"), F.first("l.txn_ref").alias("resolved_ref"))
-        .filter("n = 1")
-        .drop("n")
+    cand = (
+        orphans.alias("p")
+        .join(
+            lines.alias("l"),
+            (F.col("p.type") == F.col("l.type"))
+            & (F.col("p.gross_usd_cents") == F.col("l.amount_usd_cents"))
+            & (F.col("l.booked_at") >= F.col("p.captured_at"))
+            & (
+                F.col("l.booked_at")
+                <= F.col("p.captured_at") + F.expr(f"INTERVAL {period.match_window_s} SECONDS")
+            ),
+        )
+        .select(
+            "p.psp_txn_id",
+            F.col("l.txn_ref").alias("resolved_ref"),
+            F.col("l.type"),
+            (F.col("l.booked_at").cast("long") - F.col("p.captured_at").cast("long")).alias("gap"),
+        )
+    )
+    by_orphan = w.partitionBy("psp_txn_id").orderBy("gap", "resolved_ref")
+    by_line = w.partitionBy("resolved_ref", "type").orderBy("gap", "psp_txn_id")
+    mutual = (
+        cand.withColumn("r1", F.row_number().over(by_orphan))
+        .withColumn("r2", F.row_number().over(by_line))
+        .filter("r1 = 1 AND r2 = 1")
+        .select("psp_txn_id", "resolved_ref")
     )
     return (
-        processor.join(unique, "psp_txn_id", "left")
+        processor.join(mutual, "psp_txn_id", "left")
         .withColumn("merchant_ref", F.coalesce("merchant_ref", "resolved_ref"))
         .drop("resolved_ref")
     )
@@ -134,13 +160,13 @@ def reconcile(
     """One row per key with `status` (matched / break / timing), `root_cause`, `action` and
     the per-source figures that decided it."""
     processor = resolve_missing_refs(ledger, processor, period)
+    # rows still without a reference get a key of their own so they are reported, not lost
+    processor = processor.withColumn("unreferenced", F.col("merchant_ref").isNull()).withColumn(
+        "merchant_ref", F.coalesce("merchant_ref", F.concat(F.lit("psp:"), "psp_txn_id"))
+    )
     keyed = (
         _ledger(ledger)
-        .join(
-            _processor(processor.filter(F.col("merchant_ref").isNotNull())),
-            ["txn_ref", "kind"],
-            "full",
-        )
+        .join(_processor(processor), ["txn_ref", "kind"], "full")
         .join(_warehouse(warehouse), ["txn_ref", "kind"], "full")
     )
     in_l, in_p, in_w = (F.col(c).isNotNull() for c in ("l_lines", "p_lines", "w_lines"))
@@ -158,6 +184,7 @@ def reconcile(
             in_l & ~in_p & (F.col("l_booked_at") >= period_end - F.expr("INTERVAL 1 DAY")), "timing"
         )
         .when(in_p & ~in_l & (captured_date < F.lit(period.start)), "timing")
+        .when(in_p & ~in_l & F.col("p_unreferenced"), "unmatched_no_reference")
         .when(in_l & ~in_p, "missing_in_processor")
         .when(in_p & ~in_l & (F.col("kind") == "refund"), "unbooked_refund")
         .when(in_p & ~in_l & (F.col("kind") == "chargeback"), "unbooked_chargeback")
