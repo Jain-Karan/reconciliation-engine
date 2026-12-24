@@ -32,7 +32,10 @@ ROOT_CAUSES = {
     "unbooked_refund": (True, "book the refund"),
     "unbooked_chargeback": (True, "book the chargeback and its fee"),
     "amount_mismatch": (True, "investigate: amounts differ with no known pattern"),
-    "unmatched_no_reference": (True, "match by hand: processor row has no merchant reference"),
+    "unmatched_no_reference": (
+        True,
+        "pair by hand: same-amount candidates for a processor row with no reference",
+    ),
     "warehouse_mismatch": (True, "re-run the warehouse load for the business date"),
 }
 
@@ -43,7 +46,7 @@ class Period:
     end: date  # last business date (inclusive)
     tz: str = "America/New_York"  # the ledger's business-date timezone
     fx_rounding_cents: int = 1  # conversion rounding allowed when recomputing an FX amount
-    match_window_s: int = 900  # missing-reference heuristic: booked within 15 min of capture
+    match_window_s: int = 900  # missing-reference pairing: upper bound on the learned lag window
 
 
 def spark_session(app: str = "recon") -> SparkSession:
@@ -130,15 +133,35 @@ def _with_adjacent_day_amounts(keyed: DataFrame, processor: DataFrame) -> DataFr
     return keyed
 
 
-def resolve_missing_refs(ledger: DataFrame, processor: DataFrame, period: Period) -> DataFrame:
-    """Give processor rows without a merchant reference the ref of a ledger line with the same
-    USD amount and kind, booked within `match_window_s` after capture.
+def booking_lag_window(ledger: DataFrame, processor: DataFrame, period: Period) -> int:
+    """How long after capture the ledger books, learned from the ~98% of rows that do carry a
+    reference (99.9th percentile, capped at `match_window_s`)."""
+    lines = ledger.filter(F.col("entry_type").isin(*KINDS)).select(
+        "txn_ref", F.col("entry_type").alias("type"), "booked_at"
+    )
+    lags = (
+        processor.filter(F.col("merchant_ref").isNotNull())
+        .join(lines, (F.col("merchant_ref") == F.col("txn_ref")) & (processor.type == lines.type))
+        .select((F.col("booked_at").cast("long") - F.col("captured_at").cast("long")).alias("lag"))
+        .filter("lag >= 0")
+    )
+    q = lags.approxQuantile("lag", [0.999], 0.0005)
+    return min(period.match_window_s, int(q[0]) + 1) if q else period.match_window_s
 
-    Only ledger lines that no referenced processor row already covers are candidates, and a
-    pairing is accepted only when each side is the other's nearest candidate in time. What
-    can't be paired keeps a null reference; `reconcile` reports it as unmatched_no_reference
-    instead of dropping it."""
-    w = Window
+
+def resolve_missing_refs(
+    ledger: DataFrame, processor: DataFrame, period: Period
+) -> tuple[DataFrame, DataFrame]:
+    """Give processor rows without a merchant reference the ref of a ledger line with the same
+    USD amount and kind, booked within the learned booking-lag window after capture.
+
+    Only ledger lines that no referenced row already covers are candidates, and a pairing is
+    made only when it is the *only* candidate on both sides. Nearest-in-time is not enough: at
+    volume it pairs an orphan with the line of a sale that never settled, which hides a real
+    break. Returns the processor rows (paired ones with their ref) and the ledger keys that
+    were candidates for a pairing that couldn't be made, so `reconcile` can send both sides to
+    a human as unmatched_no_reference."""
+    window = booking_lag_window(ledger, processor, period)
     orphans = processor.filter(F.col("merchant_ref").isNull())
     covered = (
         processor.filter(F.col("merchant_ref").isNotNull())
@@ -159,29 +182,29 @@ def resolve_missing_refs(ledger: DataFrame, processor: DataFrame, period: Period
             & (F.col("l.booked_at") >= F.col("p.captured_at"))
             & (
                 F.col("l.booked_at")
-                <= F.col("p.captured_at") + F.expr(f"INTERVAL {period.match_window_s} SECONDS")
+                <= F.col("p.captured_at") + F.expr(f"INTERVAL {window} SECONDS")
             ),
         )
-        .select(
-            "p.psp_txn_id",
-            F.col("l.txn_ref").alias("resolved_ref"),
-            F.col("l.type"),
-            (F.col("l.booked_at").cast("long") - F.col("p.captured_at").cast("long")).alias("gap"),
-        )
+        .select("p.psp_txn_id", F.col("l.txn_ref").alias("resolved_ref"), F.col("l.type"))
     )
-    by_orphan = w.partitionBy("psp_txn_id").orderBy("gap", "resolved_ref")
-    by_line = w.partitionBy("resolved_ref", "type").orderBy("gap", "psp_txn_id")
-    mutual = (
-        cand.withColumn("r1", F.row_number().over(by_orphan))
-        .withColumn("r2", F.row_number().over(by_line))
-        .filter("r1 = 1 AND r2 = 1")
-        .select("psp_txn_id", "resolved_ref")
+    per_orphan = Window.partitionBy("psp_txn_id")
+    per_line = Window.partitionBy("resolved_ref", "type")
+    cand = cand.withColumn("n_o", F.count("*").over(per_orphan)).withColumn(
+        "n_l", F.count("*").over(per_line)
     )
-    return (
-        processor.join(mutual, "psp_txn_id", "left")
+    unique = cand.filter("n_o = 1 AND n_l = 1").select("psp_txn_id", "resolved_ref")
+    ambiguous_lines = (
+        cand.filter("n_o > 1 OR n_l > 1")
+        .select(F.col("resolved_ref").alias("txn_ref"), F.col("type").alias("kind"))
+        .distinct()
+        .withColumn("l_pairing_candidate", F.lit(True))
+    )
+    paired = (
+        processor.join(unique, "psp_txn_id", "left")
         .withColumn("merchant_ref", F.coalesce("merchant_ref", "resolved_ref"))
         .drop("resolved_ref")
     )
+    return paired, ambiguous_lines
 
 
 def reconcile(
@@ -189,7 +212,7 @@ def reconcile(
 ) -> DataFrame:
     """One row per key with `status` (matched / break / timing), `root_cause`, `action` and
     the per-source figures that decided it."""
-    processor = resolve_missing_refs(ledger, processor, period)
+    processor, ambiguous_lines = resolve_missing_refs(ledger, processor, period)
     # rows still without a reference get a key of their own so they are reported, not lost
     processor = processor.withColumn("unreferenced", F.col("merchant_ref").isNull()).withColumn(
         "merchant_ref", F.coalesce("merchant_ref", F.concat(F.lit("psp:"), "psp_txn_id"))
@@ -198,6 +221,7 @@ def reconcile(
         _ledger(ledger)
         .join(_processor(processor), ["txn_ref", "kind"], "full")
         .join(_warehouse(warehouse), ["txn_ref", "kind"], "full")
+        .join(ambiguous_lines, ["txn_ref", "kind"], "left")
     )
     in_l, in_p, in_w = (F.col(c).isNotNull() for c in ("l_lines", "p_lines", "w_lines"))
     # the processor stamps UTC; the period is defined in the ledger's business dates
@@ -222,6 +246,7 @@ def reconcile(
         )
         .when(in_p & ~in_l & (captured_date < F.lit(period.start)), "timing")
         .when(in_p & ~in_l & F.col("p_unreferenced"), "unmatched_no_reference")
+        .when(in_l & ~in_p & F.col("l_pairing_candidate"), "unmatched_no_reference")
         .when(in_l & ~in_p, "missing_in_processor")
         .when(in_p & ~in_l & (F.col("kind") == "refund"), "unbooked_refund")
         .when(in_p & ~in_l & (F.col("kind") == "chargeback"), "unbooked_chargeback")
