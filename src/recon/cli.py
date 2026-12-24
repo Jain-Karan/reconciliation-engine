@@ -1,4 +1,4 @@
-"""recon generate | run"""
+"""recon generate | run | stream"""
 
 from __future__ import annotations
 
@@ -33,6 +33,28 @@ def _run(a: argparse.Namespace) -> int:
     return 0
 
 
+def _stream(a: argparse.Namespace) -> int:
+    from . import engine, stream
+
+    spark = engine.spark_session()
+    spark.sparkContext.setLogLevel("ERROR")
+    drops = Path(a.work) / "drops"
+    stream.split_into_daily_drops(Path(a.data), drops)
+    period = engine.Period(date.fromisoformat(a.start), date.fromisoformat(a.end))
+    for r in stream.run(spark, drops, Path(a.work), period):
+        print(
+            json.dumps(
+                {
+                    "as_of": str(r.as_of),
+                    "open_breaks": r.open_breaks,
+                    "pending": r.pending,
+                    "new": r.new_breaks,
+                }
+            )
+        )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="recon", description="ledger / processor / warehouse recon")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -47,6 +69,14 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--start", default="2026-10-01")
     r.add_argument("--end", default="2026-10-31")
     r.set_defaults(fn=_run)
+    st = sub.add_parser(
+        "stream", help="replay the period as daily file drops, reconciling each day"
+    )
+    st.add_argument("--data", default="data/period")
+    st.add_argument("--work", default="data/stream")
+    st.add_argument("--start", default="2026-10-01")
+    st.add_argument("--end", default="2026-10-31")
+    st.set_defaults(fn=_stream)
     a = p.parse_args(argv)
     return a.fn(a)
 
