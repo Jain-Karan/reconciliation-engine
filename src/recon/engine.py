@@ -42,7 +42,7 @@ class Period:
     start: date  # first business date (inclusive)
     end: date  # last business date (inclusive)
     tz: str = "America/New_York"  # the ledger's business-date timezone
-    fx_tolerance: float = 0.02  # |ledger - processor| / gross below this, non-USD: FX rate date
+    fx_rounding_cents: int = 1  # conversion rounding allowed when recomputing an FX amount
     match_window_s: int = 900  # missing-reference heuristic: booked within 15 min of capture
 
 
@@ -90,6 +90,7 @@ def _processor(processor: DataFrame) -> DataFrame:
         F.min("settled_at").alias("p_settled_at"),
         F.first("psp_txn_id").alias("psp_txn_id"),
         F.max("unreferenced").alias("p_unreferenced"),
+        F.sum("orig_amount_minor").alias("p_orig"),
     )
 
 
@@ -98,6 +99,35 @@ def _warehouse(warehouse: DataFrame) -> DataFrame:
         F.count("*").alias("w_lines"),
         F.sum("amount_usd_cents").alias("w_amount"),
     )
+
+
+def daily_rates(processor: DataFrame) -> DataFrame:
+    """The processor's conversion rate per currency and UTC capture date, from its own report."""
+    return (
+        processor.filter(F.col("currency") != "USD")
+        .groupBy("currency", F.to_date("captured_at").alias("rate_date"))
+        .agg(F.first("fx_rate").alias("rate"))
+    )
+
+
+def _with_adjacent_day_amounts(keyed: DataFrame, processor: DataFrame) -> DataFrame:
+    """Add what the original amount converts to at the previous and next day's rate."""
+    rates = daily_rates(processor)
+    day = F.to_date("p_captured_at")
+    for name, offset in (("fx_prev_amount", -1), ("fx_next_amount", 1)):
+        r = rates.select(
+            F.col("currency").alias("_c"), F.col("rate_date").alias("_d"), F.col("rate").alias("_r")
+        )
+        keyed = (
+            keyed.join(
+                r,
+                (F.col("p_currency") == F.col("_c")) & (F.date_add(day, offset) == F.col("_d")),
+                "left",
+            )
+            .withColumn(name, F.bround(F.col("p_orig") * F.col("_r"), 0).cast("long"))
+            .drop("_c", "_d", "_r")
+        )
+    return keyed
 
 
 def resolve_missing_refs(ledger: DataFrame, processor: DataFrame, period: Period) -> DataFrame:
@@ -175,6 +205,13 @@ def reconcile(
     period_end = F.lit(period.end.isoformat()).cast("timestamp") + F.expr("INTERVAL 1 DAY")
     non_usd = F.col("p_currency") != "USD"
     diff = F.abs(F.col("l_amount") - F.col("p_gross"))
+    # an FX difference is one the processor's own rate for an adjacent day reproduces
+    keyed = _with_adjacent_day_amounts(keyed, processor)
+    fx_explained = F.lit(False)
+    for c in ("fx_prev_amount", "fx_next_amount"):
+        fx_explained = fx_explained | (
+            F.abs(F.col("l_amount") - F.col(c)) <= period.fx_rounding_cents
+        )
 
     cause = (
         F.when(F.col("l_lines") > 1, "ledger_duplicate")
@@ -198,14 +235,7 @@ def reconcile(
             & (F.col("p_fee") != 0),
             "fee_booked_net",
         )
-        .when(
-            in_l
-            & in_p
-            & (diff > 0)
-            & non_usd
-            & (diff <= F.abs(F.col("p_gross")) * period.fx_tolerance),
-            "fx_rate_date",
-        )
+        .when(in_l & in_p & (diff > 0) & non_usd & fx_explained, "fx_rate_date")
         .when(in_l & in_p & (diff > 0), "amount_mismatch")
         .when(in_l & ~in_w, "missing_in_warehouse")
         .when(in_l & in_w & (F.col("w_amount") != F.col("l_amount")), "warehouse_mismatch")
