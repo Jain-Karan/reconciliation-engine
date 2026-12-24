@@ -1,0 +1,14 @@
+{
+  "_about": "Minutes an analyst spends per flagged item, before any fix is made. 'manual' = the same list of flagged items with no root cause and no automatic timing clearance, so the analyst must establish what each one is. 'engine' = the classified list. These are stated assumptions, not measurements; 'pessimistic' shrinks the manual effort and inflates the engine's.",
+  "needs_investigation_anyway": ["amount_mismatch", "warehouse_mismatch"],
+  "scenarios": {
+    "base": {
+      "manual": {"timing": 4, "break": 15, "pairing": 8},
+      "engine": {"timing": 0, "classified": 3, "unexplained": 15, "pairing": 8}
+    },
+    "pessimistic": {
+      "manual": {"timing": 2, "break": 10, "pairing": 8},
+      "engine": {"timing": 1, "classified": 6, "unexplained": 15, "pairing": 8}
+    }
+  }
+}

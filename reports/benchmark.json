@@ -1,0 +1,103 @@
+{
+  "sales": 2455000,
+  "seed": 7,
+  "rows": {
+    "ledger": 5003182,
+    "processor": 2489087,
+    "warehouse": 2558968
+  },
+  "generate_seconds": 10.3,
+  "reconcile_seconds": 57.5,
+  "ledger_records_per_second": 87078,
+  "hardware": "local[*] on 2 vCPU, 8 GB",
+  "flagged": {
+    "timing": 96722,
+    "warehouse_duplicate": 3682,
+    "unbooked_refund": 3682,
+    "missing_in_ledger": 4910,
+    "amount_mismatch": 2455,
+    "ledger_duplicate": 3682,
+    "missing_in_processor": 4901,
+    "fx_rate_date": 4672,
+    "missing_in_warehouse": 4910,
+    "fee_booked_net": 4910,
+    "unmatched_no_reference": 300
+  },
+  "accuracy": {
+    "injected_breaks": 37813,
+    "detected": 37812,
+    "missed": 1,
+    "false_breaks": 292,
+    "false_breaks_by_cause": {
+      "unmatched_no_reference": 292
+    },
+    "recall_pct": 99.997,
+    "precision_pct": 99.234,
+    "root_cause_accuracy_pct": 99.976,
+    "timing_items": 96721,
+    "timing_recognised": 96721,
+    "per_cause": {
+      "amount_mismatch": {
+        "injected": 2455,
+        "classified_correctly": 2455
+      },
+      "fee_booked_net": {
+        "injected": 4910,
+        "classified_correctly": 4910
+      },
+      "fx_rate_date": {
+        "injected": 4672,
+        "classified_correctly": 4672
+      },
+      "ledger_duplicate": {
+        "injected": 3682,
+        "classified_correctly": 3682
+      },
+      "missing_in_ledger": {
+        "injected": 4910,
+        "classified_correctly": 4910
+      },
+      "missing_in_processor": {
+        "injected": 4910,
+        "classified_correctly": 4901
+      },
+      "missing_in_warehouse": {
+        "injected": 4910,
+        "classified_correctly": 4910
+      },
+      "unbooked_refund": {
+        "injected": 3682,
+        "classified_correctly": 3682
+      },
+      "warehouse_duplicate": {
+        "injected": 3682,
+        "classified_correctly": 3682
+      }
+    },
+    "confusion": {
+      "matched -> unmatched_no_reference": 292,
+      "missing_in_processor -> timing": 1,
+      "missing_in_processor -> unmatched_no_reference": 8
+    }
+  },
+  "triage_model": {
+    "base": {
+      "manual_hours": 15939.1,
+      "engine_hours": 2421.2,
+      "reduction_pct": 84.8,
+      "breaks_only_reduction_pct": 74.5
+    },
+    "pessimistic": {
+      "manual_hours": 9564.7,
+      "engine_hours": 5800.7,
+      "reduction_pct": 39.4,
+      "breaks_only_reduction_pct": 33.9
+    }
+  },
+  "daily_mode": {
+    "sales": 100000,
+    "breaks": 1543,
+    "mean_days_earlier_than_month_end": 15.5,
+    "median_days_earlier_than_month_end": 16
+  }
+}
