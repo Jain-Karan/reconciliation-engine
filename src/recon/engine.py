@@ -144,7 +144,8 @@ def reconcile(
         .join(_warehouse(warehouse), ["txn_ref", "kind"], "full")
     )
     in_l, in_p, in_w = (F.col(c).isNotNull() for c in ("l_lines", "p_lines", "w_lines"))
-    period_start = F.lit(period.start.isoformat()).cast("timestamp")
+    # the processor stamps UTC; the period is defined in the ledger's business dates
+    captured_date = F.to_date(F.from_utc_timestamp("p_captured_at", period.tz))
     period_end = F.lit(period.end.isoformat()).cast("timestamp") + F.expr("INTERVAL 1 DAY")
     non_usd = F.col("p_currency") != "USD"
     diff = F.abs(F.col("l_amount") - F.col("p_gross"))
@@ -156,7 +157,7 @@ def reconcile(
         .when(
             in_l & ~in_p & (F.col("l_booked_at") >= period_end - F.expr("INTERVAL 1 DAY")), "timing"
         )
-        .when(in_p & ~in_l & (F.col("p_captured_at") < period_start), "timing")
+        .when(in_p & ~in_l & (captured_date < F.lit(period.start)), "timing")
         .when(in_l & ~in_p, "missing_in_processor")
         .when(in_p & ~in_l & (F.col("kind") == "refund"), "unbooked_refund")
         .when(in_p & ~in_l & (F.col("kind") == "chargeback"), "unbooked_chargeback")
